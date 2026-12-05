@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 5070-10400f: RTX 5070 12 GB + i5-10400F, 2560x1440 output, DLSS quality.
+#
+# Put this beside larp.exe (or source it) and run it in place of the exe.
+# The layer's own defaults are untouched: everything here is this machine's.
+set -eu
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+# Native 1440p output; DLSS from 1712x960 (quality, 2/3 of the output).
+: "${LARP_RESOLUTION:=2560x1440}"
+: "${LARP_UPSCALER:=dlss}"
+: "${LARP_UPSCALER_SCALE:=0.667}"
+
+# The DLSS model folder: the folder holding nvngx_dlss.dll (for example the
+# Streamline 2.14.16 bin\x64). `_nvngx.dll` comes from the NVIDIA Wine driver.
+: "${LARP_DLSS_PATH:=}"
+
+# Pipeline cache and saves on the fast btrfs volume beside the game, not the
+# NTFS one: one blob per host pipeline is read at every start.
+: "${LARP_CACHE_DIR:=/run/media/nazar/Gaaaymes/larp-cache}"
+: "${LARP_DATA_DIR:=/run/media/nazar/Gaymes/larp-test/data}"
+
+# Preloading: run once with LARP_PRELOAD=1 so the listed pipelines are made,
+# saved and flushed (LARP_PRELOAD_FLUSH_S, default 10 s), then run normally.
+: "${LARP_PRELOAD_THREADS:=high}"
+
+export LARP_RESOLUTION LARP_UPSCALER LARP_UPSCALER_SCALE LARP_DLSS_PATH \
+       LARP_CACHE_DIR LARP_DATA_DIR LARP_PRELOAD_THREADS
+
+exec "$here/larp.exe" "$@"

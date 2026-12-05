@@ -178,6 +178,18 @@ pub fn run(
             matches!(console, Console::SeriesS),
             res,
         );
+        // The title's interface is authored at its 4K `uiResolution`; at a
+        // smaller output its live pair is the output size, so the interface
+        // scales too large. Keep the pair at 3840x2160: the 5070-10400f
+        // machine runs 2560x1440 and the menu/HUD was oversized without it.
+        if res != (3840, 2160) {
+            // SAFETY: this build's mapped code, before a title thread runs;
+            // every site is byte-checked and a mismatch changes nothing.
+            match unsafe { patch_ui_4k(image.base()) } {
+                Ok(()) => tracing::info!("interface size kept at 3840x2160 for {res:?}"),
+                Err(e) => tracing::warn!("interface size patch: {e}"),
+            }
+        }
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -618,4 +630,86 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+}
+
+/// `rel32` from the end of an instruction at `next` to `to`.
+fn rel32(next: usize, to: usize) -> [u8; 4] {
+    ((to as i64 - next as i64) as i32).to_le_bytes()
+}
+
+/// Victory-5070's interface-size patches, for this build: the title's
+/// interface stays authored at 3840x2160 while the output is smaller, so the
+/// interface matrix divides by 4K (otherwise it divides by the output size and
+/// the interface is too large and clipped).
+///
+/// # Safety
+/// `base` is the mapped image of this build, before a title thread runs.
+unsafe fn patch_ui_4k(base: usize) -> Result<(), String> {
+    const UI: u64 = 3840u64 | (2160u64 << 32);
+
+    // +0x26192d2: the load of the settings' +0x1e8 flag becomes a jump to a
+    // trampoline that writes the 4K pair into +0x1ec/+0x1f0, sets the flag
+    // and returns to the test.
+    let site = base + 0x26_192d2;
+    let tramp = base + 0x5f4_0966;
+    let mut code = vec![0x48, 0xba]; // movabs rdx, ui pair
+    code.extend(UI.to_le_bytes());
+    code.extend([0x48, 0x89, 0x90, 0xec, 0x01, 0x00, 0x00]); // mov [rax+1ech], rdx
+    code.extend([0x41, 0xb0, 0x01]); // mov r8b, 1
+    code.push(0xe9); // jmp back
+    code.extend(rel32(tramp + code.len() + 4, site + 7));
+    debug_assert_eq!(code.len(), 25);
+    unsafe { larp_loader::callhook::patch_bytes(tramp, &[0xcc; 25], &code) }
+        .map_err(|e| e.to_string())?;
+    let mut jump = vec![0xe9];
+    jump.extend(rel32(site + 5, tramp));
+    jump.extend([0x90, 0x90]);
+    unsafe {
+        larp_loader::callhook::patch_bytes(site, &[0x44, 0x8a, 0x80, 0xe8, 0x01, 0x00, 0x00], &jump)
+    }
+    .map_err(|e| e.to_string())?;
+
+    // +0x1de4118: the two conditional moves that choose the output size over
+    // the settings' interface size are removed.
+    unsafe {
+        larp_loader::callhook::patch_bytes(
+            base + 0x1de_4118,
+            &[
+                0x80, 0x3d, 0xd5, 0xf7, 0xb5, 0x08, 0x00, 0x49, 0x0f, 0x44, 0xc7, 0x49, 0x0f,
+                0x44, 0xf6,
+            ],
+            &[0x90; 15],
+        )
+    }
+    .map_err(|e| e.to_string())?;
+
+    // +0x1de4127: the two stores that record the renderer's interface size
+    // become a jump to a trampoline that writes the 4K pair into the globals
+    // +0x92d7924/+0x92d7928.
+    let site = base + 0x1de_4127;
+    let tramp = base + 0x5f4_09a6;
+    let mut code = vec![0x48, 0xb8]; // movabs rax, ui pair
+    code.extend(UI.to_le_bytes());
+    code.extend([0x48, 0x89, 0x05]); // mov [rip+disp], rax
+    code.extend(rel32(tramp + 17, base + 0x92d_7924));
+    code.push(0xe9); // jmp back
+    code.extend(rel32(tramp + code.len() + 4, site + 16));
+    debug_assert_eq!(code.len(), 22);
+    unsafe { larp_loader::callhook::patch_bytes(tramp, &[0xcc; 22], &code) }
+        .map_err(|e| e.to_string())?;
+    let mut jump = vec![0xe9];
+    jump.extend(rel32(site + 5, tramp));
+    jump.extend([0x90; 11]);
+    unsafe {
+        larp_loader::callhook::patch_bytes(
+            site,
+            &[
+                0x8b, 0x00, 0x89, 0x05, 0xf5, 0x37, 0x4f, 0x07, 0x8b, 0x06, 0x89, 0x05, 0xf1,
+                0x37, 0x4f, 0x07,
+            ],
+            &jump,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
