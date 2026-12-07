@@ -1385,6 +1385,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Pre-create the host D3D12 placed texture on this background
+        // streaming/detile thread (unlocked) so `Host::mips_send` on the GPU
+        // submit thread never stalls on `CreatePlacedResource` / `CreateHeap`.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
