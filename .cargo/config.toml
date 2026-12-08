@@ -3,3 +3,11 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+[target.x86_64-pc-windows-msvc]
+# x86-64-v2 (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B) instead of
+# baseline SSE2: about 16% off XMA frame decoding. Every CPU with AVX has
+# them (Intel Nehalem and AMD Bulldozer on), so this leaves out no CPU the
+# title can run on, the AVX1-only ones of #2329 included; x86-64-v3 (AVX2)
+# would leave those out.
+rustflags = ["-C", "target-cpu=x86-64-v2"]
