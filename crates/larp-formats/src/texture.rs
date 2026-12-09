@@ -795,7 +795,11 @@ impl Layout {
         if whole {
             return self.size;
         }
-        let m = &self.mips[first as usize];
+        // Past the last mip the suffix is empty: the whole size, as the slice
+        // over the suffix gave it before.
+        let Some(m) = self.mips.get(first as usize) else {
+            return self.size;
+        };
         let end = match m.tail {
             Some(_) => self.alignment,
             None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
@@ -2205,6 +2209,23 @@ mod tests {
             .max()
             .unwrap_or(l.size)
             .min(l.size)
+    }
+
+    /// `first == mips.len()` (an empty suffix) is the whole size, as the
+    /// slice over the suffix gave it, never an index past the list.
+    #[test]
+    fn bytes_from_an_empty_suffix_is_the_whole_size() {
+        let shape = [129, 127, 1];
+        let d = desc(Dimension::Tex2d, shape, full_chain(&shape), 4, 1, Swizzle::SW_4KB_S);
+        let mut l = Layout::new(&d).expect("valid layout");
+        assert_eq!(l.bytes_from(d.mips), l.size);
+        // A list shorter than the description's chain: past its end.
+        let kept = l.mips.len() - 1;
+        l.mips.truncate(kept);
+        let first = kept as u32;
+        assert!(first < l.desc.mips);
+        assert_eq!(l.bytes_from(first), l.size);
+        assert_eq!(l.bytes_from(first), reference_bytes_from(&l, first));
     }
 
     fn check_against_reference(l: &Layout, rng: &mut Rng) {
