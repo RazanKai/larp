@@ -31,6 +31,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -50,6 +51,9 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
@@ -64,10 +68,15 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -92,8 +101,10 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod record_stats;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -130,8 +141,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
-pub use output_mode::set_present_size;
+pub use host::{
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -199,3 +213,5 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+pub mod hud_layout;
