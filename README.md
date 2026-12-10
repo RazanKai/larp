@@ -7,8 +7,8 @@ run and tune the game on one machine, and it tracks both upstream lines:
 - **GitHub:** <https://github.com/larpcity/larp>
 - **Self-hosted:** <https://git.larpcity.xyz/larpcity/larp>
 
-The upstream README is kept as [`README-upstream.md`](README-upstream.md); the
-upstream guides remain in [`docs/`](docs/).
+The upstream README and setup guides live on the upstream `main` branch; this
+branch keeps the machine notes and the shared guides in [`docs/`](docs/).
 
 **This repository contains no game files, code, or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the developer or
@@ -79,7 +79,7 @@ cargo xwin build --release -p larp --target x86_64-pc-windows-msvc
 ```
 
 The replacement shaders need DXC; point `DXC` at the `dxc` binary and put its
-libraries on `LD_LIBRARY_PATH` (see `README-upstream.md`). The resulting
+libraries on `LD_LIBRARY_PATH` (see the upstream README on `main`). The resulting
 `larp.exe` needs its `shader-replace/` folder beside it.
 
 ## Cache
