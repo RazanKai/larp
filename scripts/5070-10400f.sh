@@ -24,7 +24,38 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # saved and flushed (LARP_PRELOAD_FLUSH_S, default 10 s), then run normally.
 : "${LARP_PRELOAD_THREADS:=high}"
 
+# Streamed-texture pool: 3000 MB is the best fit for this card (2500 is
+# safer, 3500 starts spilling). Override with --stream-budget or
+# LARP_STREAM_BUDGET.
+: "${LARP_STREAM_BUDGET:=3000}"
+
 export LARP_RESOLUTION LARP_UPSCALER LARP_UPSCALER_SCALE LARP_DLSS_PATH \
-       LARP_CACHE_DIR LARP_DATA_DIR LARP_PRELOAD_THREADS
+       LARP_CACHE_DIR LARP_DATA_DIR LARP_PRELOAD_THREADS LARP_STREAM_BUDGET
+
+# Make the stream budget this machine's default for `run`, unless the
+# caller already passed one. Insert before a trailing `--` (title args).
+if [ "${1:-}" = "run" ]; then
+    has_budget=0
+    for arg in "$@"; do
+        case "$arg" in
+            --stream-budget|--stream-budget=*) has_budget=1 ;;
+        esac
+    done
+    if [ "$has_budget" = 0 ]; then
+        args=()
+        inserted=0
+        for arg in "$@"; do
+            if [ "$arg" = "--" ] && [ "$inserted" = 0 ]; then
+                args+=(--stream-budget "$LARP_STREAM_BUDGET")
+                inserted=1
+            fi
+            args+=("$arg")
+        done
+        if [ "$inserted" = 0 ]; then
+            args+=(--stream-budget "$LARP_STREAM_BUDGET")
+        fi
+        set -- "${args[@]}"
+    fi
+fi
 
 exec "$here/larp.exe" "$@"
