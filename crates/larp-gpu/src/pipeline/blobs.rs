@@ -1245,12 +1245,23 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && !super::manifest::waiting() && WRITTEN.load(Relaxed) == written {
+    if !save_due(
+        super::created::waiting(),
+        super::manifest::waiting(),
+        written,
+        WRITTEN.load(Relaxed),
+    ) {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Whether the writer has a save to do: the list of creations or the warm
+/// manifest changed, or entries were written since the last save.
+fn save_due(created_waiting: bool, manifest_waiting: bool, written: u64, saved: u64) -> bool {
+    created_waiting || manifest_waiting || written != saved
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
