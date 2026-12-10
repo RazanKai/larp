@@ -25,12 +25,12 @@
 //! without them each one's site in the title's code is patched in place the
 //! first time it faults ([`patch_wait`]), so that the loop runs natively.
 //!
-//! `insertq` with immediates is not emulated past its first execution at a
-//! site: it becomes a call to native code ([`insertq_thunk`]).
-//!
 //! The decoding, the bit-field arithmetic, the loop's arithmetic and the
 //! patch's bytes touch no Windows interface; the rest is compiled for Windows
 //! only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
 
 mod insertq_thunk;
 
@@ -671,15 +671,14 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]) or an `insertq`
-/// ([`insertq_thunk`]), or patching a wait ([`patch_wait`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
+/// ([`patch_wait`]) or replacing an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
-/// Reads this module's switches and decides, once and before any title code
-/// runs, whether `monitorx` and `mwaitx` are patched where they fault: when
-/// the host lacks them (on one that has them they never fault) and
-/// [`PATCH_WAITS`] is not off.
+/// Decides, once and before any title code runs, whether `monitorx` and
+/// `mwaitx` are patched where they fault: when the host lacks them (on one
+/// that has them they never fault) and [`PATCH_WAITS`] is not off.
 #[cfg(windows)]
 pub(crate) fn configure() {
     insertq_thunk::configure();
@@ -728,10 +727,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else {
-        // An `insertq` this thread faulted on became a call meanwhile: run it.
-        if insertq_thunk::resumes(rip) {
-            return -1;
-        }
         // Bytes read while another thread patched them may be a mix of old
         // and new: resume at the same address, to fault again on the old
         // instruction or run the new one.
@@ -741,7 +736,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
-        return 0;
+        // An `insertq` this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
     };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {

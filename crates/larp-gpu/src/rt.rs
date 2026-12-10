@@ -5494,27 +5494,6 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
-        use super::pre_copy_uav_targets;
-
-        // Distinct AS buffers + positions copy: barriers all three in one batch.
-        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
-        assert_eq!(&targets[..len], &[1, 2, 3]);
-
-        // Distinct AS buffers without positions copy: barriers source and destination.
-        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
-        assert_eq!(&targets[..len], &[1, 2]);
-
-        // Suballocated source and destination in the same buffer + positions copy: deduplicates AS buffer.
-        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
-        assert_eq!(&targets[..len], &[1, 3]);
-
-        // Same AS buffer and no positions copy: single barrier.
-        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
-        assert_eq!(&targets[..len], &[1]);
-    }
-
-    #[test]
     fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
         use super::{
             COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
@@ -5534,5 +5513,26 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        use super::pre_copy_uav_targets;
+
+        // Distinct AS buffers + positions copy: barriers all three in one batch.
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+
+        // Distinct AS buffers without positions copy: barriers source and destination.
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+
+        // Suballocated source and destination in the same buffer + positions copy: deduplicates AS buffer.
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+
+        // Same AS buffer and no positions copy: single barrier.
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
     }
 }
