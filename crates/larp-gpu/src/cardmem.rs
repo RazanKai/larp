@@ -177,6 +177,7 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
+    SLOT_PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -452,6 +453,18 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
 }
 
+/// Whether a shared buffer of `bytes` may be made for small copies
+/// (`crate::wcslots`): with it the card's use stays at or under its target.
+/// A chunk takes the place of many copies of at least 64 KiB each, so this
+/// is a saving, not the placement of new demand; the four-fifths bound for
+/// a copy of its own would refuse it exactly when it is most useful. With
+/// no figures, it may. What was allowed since the frame's look is counted
+/// with the use, as [`may_place`].
+pub(crate) fn may_place_shared_copies(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    reserve_placement(&SLOT_PLACED_SINCE, f.used, f.target(), bytes)
+}
+
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
     placed.fetch_update(Relaxed, Relaxed, |current| {
         let next = current.checked_add(bytes)?;
@@ -530,6 +543,8 @@ const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// The bytes [`may_place_shared_copies`] allowed since that look.
+static SLOT_PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
