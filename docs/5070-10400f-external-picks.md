@@ -72,10 +72,9 @@ driver, with a fresh driver cache and both creation orders:
 
 Changing a sampler state costs nothing extra here, with or without the pin.
 The pin would also compile all sampler pipelines once more on the first run.
-It was therefore **not** put in the default branch; it is on the optional
-branch `optional/sampler-pin` (with `LARP_SAMPLER_PIN=0` as its control). If
-a slow hold ever follows two *complete* runs, that is the first thing to
-test.
+It was therefore **not** taken: its branch was deleted after the test. If
+a slow hold ever follows two *complete* runs, VictoryArch's `e0d11d3c` can be
+cherry-picked again, with `LARP_SAMPLER_PIN=0` as its control.
 
 ## Verification of this build
 
@@ -99,7 +98,7 @@ test.
 
 | Candidate | Source | Why not |
 |---|---|---|
-| Static sampler pin (`e0d11d3c`) | VictoryArch | Its premise does not reproduce on this driver (see above). Ready on `optional/sampler-pin` |
+| Static sampler pin (`e0d11d3c`) | VictoryArch | Its premise does not reproduce on this driver (see above). Tested and rejected; branch deleted |
 | Keep updatable ray-tracing structures whole (`#4021`); skip the compacted-size query on updates (`#1690`) | upstream PRs, freaky-larp | Fixes for a Wine Xid 13/109. Every device removal in the test logs happened on Proton 10; none of the GE-Proton11-6 runs has. #4021 also gives up compaction of skinned structures, and this card already keeps ~0.5 GB in shared memory. Both need a manual port |
 | Keep empty texture heaps mapped (`#595`, `brunofgmag`) | VictoryArch `7803076f`, a branch in this repo | The other Xid 13/109 fix class. About 500 lines of conflict in `cardmem.rs` and `texheap.rs`; the same stability record as above |
 | Restore queued upload bytes on a concurrent release (`#3732`) | upstream PR, freaky-larp | Real accounting fix for long streaming sessions; conflicts in `texevents.rs`, needs a port |
@@ -109,7 +108,7 @@ test.
 | In-play pipeline worker cap | VODKA, upstream PR #3740 | No evidence here: in-play pipelines are made by the title's own thread while it waits |
 | `LARP_PRELOAD_THREADS=6` | VODKA | `high` (9 workers) is upstream's measured 12% faster on a cold compile and fits in this machine's memory |
 | `LARP_PIPELINE_WAIT_MS=8` with the Wine wait hunk (`22be8a6`) | freaky-larp | Turns a long wait for a new pipeline into a dropped draw: the object is not drawn until the pipeline is made. This tree keeps upstream's waiting |
-| BVH box test that keeps grazing rays (`138445dc`) | VictoryArch | A visual fix (black blotches near walls) that re-translates every shader once. Ready on `optional/bvh-grazing-ray`; not seen on this machine |
+| BVH box test that keeps grazing rays (`138445dc`) | VictoryArch | A visual fix (black blotches near walls) that re-translates every shader once. Ready on `optional/bvh-grazing-ray` (pushed to origin); not seen on this machine |
 | Descriptor read spin restarts (`266562f`), drain condvar (`47cb210`) | freaky-larp | Robustness changes with nothing measured on this machine |
 | Larger mip pre-create designs | upstream #2694, #3092, #5698 | Superseded here by the 4-line `3f3d50f` form; they can be revisited with a profile of the submit thread |
 | DStorage worker budget, libdeflate, host shaders precompiled, freed-memory quarantine, `vamem`, overlay worker | VictoryArch | Opt-in or unmeasured subsystems of 200–4,000 lines |
