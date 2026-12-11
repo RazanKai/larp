@@ -57,7 +57,8 @@ pipeline already had a blob, where runs of the same executable held for
 12–29 seconds. Those slow runs each followed a run that was closed during
 the hold, which is consistent with the cache being left in a poor state by
 an interrupted warm-up. Complete runs after them were fast (532 s then 17 s
-on the same executable).
+on the same executable). Two complete runs of this update held for 20 s and
+17 s, so the pin was not needed.
 
 The static-sampler pin from VictoryArch (`e0d11d3c`) claims a different
 cause: that the order workers first meet sampler states changes the driver's
@@ -87,7 +88,12 @@ test.
 - Of 158 replacement shader files, only the four local-shadow shaders (and
   their `heap-2097152` copies) differ from the last build you ran; the other
   150 are byte-identical, so nothing else invalidates the shader cache.
-- Game runs with manual driving have not been done as part of this update.
+- Two complete game runs on this machine with manual driving (`ext-1.log`
+  and `ext-2.log` under `/run/media/nazar/Gaymes/larp-test`): startup holds
+  20 s and 17 s, `created_without_blob` 4 then 0 (the four are the changed
+  local-shadow shaders), in-play pipeline waits 1 then 0, no device removal
+  or Xid. Host-side medians ~29 fps with the card 74–80% busy on both runs;
+  routes were not identical, so frame times are not an A/B.
 
 ## What was left out
 
