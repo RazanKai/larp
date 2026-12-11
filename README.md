@@ -39,8 +39,9 @@ minutes.
 ## What this branch changes
 
 - `scripts/5070-10400f.sh` — this machine's defaults: 2560×1440, DLSS quality
-  at 2/3, the btrfs cache/data paths, and `LARP_STREAM_BUDGET=3000`, injected
-  as `--stream-budget 3000` for `run` unless one is passed explicitly.
+  at 2/3, a 60 fps requested cap (`LARP_FRAME_RATE=60`, no frame generation),
+  the btrfs cache/data paths, and `LARP_STREAM_BUDGET=3000`, injected as
+  `--stream-budget 3000` for `run` unless one is passed explicitly.
 - 1440p output and the 4K interface patch.
 - DLSS quality default of 2/3 (`0.667`).
 - Pipeline cache loading: a persistent `blobs-index-v1.txt` beside the blobs,
@@ -73,9 +74,9 @@ scripts/5070-10400f.sh run "Z:\path\to\game.exe" --console series-x --execute
 ```
 
 The script supplies `LARP_RESOLUTION=2560x1440`, `LARP_UPSCALER=dlss`,
-`LARP_UPSCALER_SCALE=0.667`, `LARP_CACHE_DIR`, `LARP_DATA_DIR`, and the 3000 MB
-stream budget. Override any of them in the environment, or pass
-`--stream-budget <MB>` itself.
+`LARP_UPSCALER_SCALE=0.667`, `LARP_FRAME_RATE=60`, `LARP_CACHE_DIR`,
+`LARP_DATA_DIR`, and the 3000 MB stream budget. Override any of them in the
+environment, or pass `--stream-budget <MB>` itself.
 
 ## Build
 
