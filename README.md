@@ -50,8 +50,7 @@ minutes.
 - External picks of 2026-12-11, each its own commit: stream category budgets
   with `--stream-budget`, the mip lock, a faster refusal by a full texture
   heap, faster small-mip detile and tile, a local-shadow shader fix, streamed
-  textures made off the submit thread, static samplers pinned under Wine, and
-  an x86-64-v2 build. Sources, measurements and what was left out are in
+  textures made off the submit thread, and an x86-64-v2 build. Sources, measurements and what was left out are in
   [`docs/5070-10400f-external-picks.md`](docs/5070-10400f-external-picks.md).
 - Merged upstream lines, latest first: `cc87ef84`, self-hosted `b0943852` and
   `b51fbc40`, GitHub `0e2680dc`, self-hosted `d9371287` (see
@@ -103,9 +102,6 @@ The build targets x86-64-v2 (`.cargo/config.toml`), which this CPU has.
   on open, one whole record at a time.
 - A new executable invalidates `warm-manifest-v1.bin`, so the first start
   re-describes the list. Blobs are still reused; `created_without_blob` stays 0.
-- Static samplers are pinned in a fixed order at start (`LARP_SAMPLER_PIN=0`
-  turns it off). The first start after the 2026-12-11 update compiles the
-  pipelines with static samplers once more, so it is slower than the second.
 
 ## Known limits on this machine
 
