@@ -49,9 +49,10 @@ minutes.
   existing blobs; they do not recreate the pipeline cache.
 - External picks of 2026-12-11, each its own commit: stream category budgets
   with `--stream-budget`, the mip lock, a faster refusal by a full texture
-  heap, faster small-mip detile and tile, a local-shadow shader fix, streamed
-  textures made off the submit thread, and an x86-64-v2 build. Sources, measurements and what was left out are in
-  [`docs/5070-10400f-external-picks.md`](docs/5070-10400f-external-picks.md).
+  heap, an atomic placement-budget reservation, faster small-mip detile and
+  tile, a local-shadow shader fix, streamed textures made off the submit
+  thread, and an x86-64-v2 build. Sources, measurements and what was left out
+  are in [`docs/5070-10400f-external-picks.md`](docs/5070-10400f-external-picks.md).
 - Merged upstream lines, latest first: `cc87ef84`, self-hosted `b0943852` and
   `b51fbc40`, GitHub `0e2680dc`, self-hosted `d9371287` (see
   `git log --first-parent`).
@@ -101,15 +102,21 @@ The build targets x86-64-v2 (`.cargo/config.toml`), which this CPU has.
 - `blobs-index-v1.txt` is a flat name index; a torn or foreign index is healed
   on open, one whole record at a time.
 - A new executable invalidates `warm-manifest-v1.bin`, so the first start
-  re-describes the list. Blobs are still reused; `created_without_blob` stays 0.
+  re-describes the list. Blobs are still reused; `created_without_blob` is 0 on
+  a warm start. A changed replacement shader creates new blobs for its
+  pipelines: the 2026-12-11 local-shadow fix created 4 on the first start,
+  none on the second.
 
 ## Known limits on this machine
 
-- Moderate scenes (~4–6k draws) run around 26–30 fps with the GPU at 86–96%
-  busy.
+- Moderate scenes (~4–6k draws) run around 26–30 fps with the GPU at 74–96%
+  busy. Two complete runs of the 2026-12-11 build had a ~29 fps host median
+  at 74–80% busy.
 - The densest areas (~11k draws) are GPU-bound at roughly 19–23 fps.
 - 12 GB is tight at series-x + 1440p; heavy areas spill into shared memory.
 - Stutters in these logs are GPU/streaming or window events, not CPU recording.
+  A first use of a pipeline outside the preload list can also cost about a
+  second in the driver even when its blob exists (once in two runs).
 - `--stream-budget 3000` is the best balance found here; 2500 is safer, 3500
   starts spilling.
 
@@ -121,6 +128,5 @@ The build targets x86-64-v2 (`.cargo/config.toml`), which this CPU has.
 
 ## License
 
-GPL-3.0-or-later. See [`LICENSE`](LICENSE) and
-[`THIRD-PARTY.md`](THIRD-PARTY.md). No game files, saves, or assets belong in
-this repository.
+GPL-3.0-or-later. See [`LICENSE`](LICENSE). No game files, saves, or assets
+belong in this repository.
