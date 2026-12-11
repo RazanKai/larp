@@ -50,6 +50,64 @@ Six cells of `detile_bench` on this CPU (median µs for the tail aggregates):
 
 (detile / tile, `4K BC7 64KB_S mips <=64 wide`; the other tail cases agree.)
 
+## Shared copy slots (`3d35f8e3`)
+
+The baseline memory account put the avoidable cost in title-memory copies,
+not in texture heaps. With series-x, 2560×1440, DLSS Quality and a 3000 MB
+stream budget, the diagnostic run showed 3,372 taken-buffer copies holding
+503.7 MB of card memory for 298.5 MB of title ranges, and 2,664 buffer-object
+copies holding 229.0 MB for 72.7 MB of objects. The copies pool was 1,241 MB.
+
+`3d35f8e3` ports the small-copy slot idea from upstream #5697 (`87c3c1fb`,
+`c77c9956`) with this tree's copy-queue uploads. Copies of up to 32 KiB take
+768-byte-aligned slots in shared 4 MiB buffers; readback copies keep their
+own buffers. The slot's base is carried through the copy and used as the
+`CopyBufferRegion` destination. The direct mapped-write path (`084ddcdd`) is
+not used: the later `9a067673` disables it by default under Wine, and forcing
+it would add an unvalidated Proton path. A new chunk is allowed while the
+card's use stays under its target, because it replaces many allocations of at
+least 64 KiB each.
+
+Diagnostic A/B, same settings:
+
+| measure | before | after | change |
+|---|---:|---:|---:|
+| copies pool on the card | 1,241 MB | 867 MB | -374 MB |
+| taken-buffer copies | 503.7 MB | 307.6 MB | -196.1 MB |
+| buffer-object copies | 229.0 MB | 70.6 MB | -158.4 MB |
+| card-own peak | 10,449 MB | 10,319 MB | -130 MB |
+| card-own at the end | 10,236 MB | 9,746 MB | -490 MB |
+| shared peak | 658 MB | 642 MB | -16 MB |
+
+Normal-release A/B, FG off and 60 fps requested:
+
+| measure | control | candidate 1 | candidate 2 |
+|---|---:|---:|---:|
+| card-own peak | 10,566 MB | 10,261 MB | 10,267 MB |
+| shared peak | 546 MB | 786 MB once | 546 MB |
+| shared at the end | 546 MB | 546 MB | 546 MB |
+| median fps | 32.0 | 32.2 | 31.7 |
+| median host prep | 3.4 ms | 3.5 ms | 3.6 ms |
+| faults / Xid | 0 | 0 | 0 |
+
+Candidate 1's 786 MB shared sample came during a 180 ms hitch and fell back
+to 546 MB; candidate 2 and the diagnostic candidate did not repeat it. Routes
+were manually driven, so pressure levels and stream refusals are not a clean
+comparison. One diagnostic title-memory check reported a 2 KiB write-combined
+title buffer written without a lock; that check hashes title memory, not the
+slot buffers, and is unrelated to this change. The `larp-gpu` suite passed
+659 tests with 0 failures under GE-Proton11-6.
+
+The other #5697 parts were not taken. `2bfec371` only changes the compaction
+trigger and depends on the relocation machinery from `29c6e056`, which is
+absent here; the copy-pool reduction removed the case for that larger port.
+`29c6e056` and `f2fe922d` also add an elastic stream budget that can raise
+demand. `084ddcdd` and `9a067673` are the direct-write path described above.
+The 32 MiB block, early-copy and `<10 GiB` gating changes were not justified
+by this machine's measurements. PR #2784 was rejected because removing the
+kept-mip ceiling can increase cache VRAM; `1febc585`, PR #5238 and #595 are
+different heap policies and were not needed after this result.
+
 ## The startup question
 
 Five runs held the title at start for 167–532 seconds even though every

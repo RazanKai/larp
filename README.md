@@ -54,6 +54,11 @@ minutes.
   tile, a local-shadow shader fix, streamed textures made off the submit
   thread, and an x86-64-v2 build. Sources, measurements and what was left out
   are in [`docs/5070-10400f-external-picks.md`](docs/5070-10400f-external-picks.md).
+- Shared copy slots (`3d35f8e3`): small title-memory and buffer-object copies
+  now share slots instead of taking 64 KiB-or-larger buffers each. The copies
+  pool fell by 374 MB and the release card-own peak fell from 10,566 MB to
+  10,261-10,267 MB, with no frame-rate or stability regression on this machine.
+  Measurements and deferred #5697 parts are in the same document.
 - Merged upstream lines, latest first: `cc87ef84`, self-hosted `b0943852` and
   `b51fbc40`, GitHub `0e2680dc`, self-hosted `d9371287` (see
   `git log --first-parent`).
