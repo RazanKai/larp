@@ -18,7 +18,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # Pipeline cache and saves on the fast btrfs volume beside the game, not the
 # NTFS one: one blob per host pipeline is read at every start.
 : "${LARP_CACHE_DIR:=/run/media/nazar/Gaaaymes/larp-cache}"
-: "${LARP_DATA_DIR:=/run/media/nazar/Gaymes/larp-test/data}"
+: "${LARP_DATA_DIR:=/run/media/nazar/Gaaaymes/larp-test/data}"
 
 # Preloading: run once with LARP_PRELOAD=1 so the listed pipelines are made,
 # saved and flushed (LARP_PRELOAD_FLUSH_S, default 10 s), then run normally.
