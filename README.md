@@ -60,11 +60,12 @@ minutes.
   10,261-10,267 MB, with no frame-rate or stability regression on this machine.
   Measurements and deferred #5697 parts are in the same document.
 - Automated cutscene benchmarks (`tools/bench/`): wait for the shader hold,
-  press and hold Enter, verify the render-phase start, measure for 250 seconds,
+  press and hold Enter, verify the render-phase start, measure for 275 seconds,
   and emit frame/resource reports. The first matrix and its findings are in
   [`docs/5070-10400f-bench.md`](docs/5070-10400f-bench.md).
-- Merged upstream lines, latest first: `cc87ef84`, self-hosted `b0943852` and
-  `b51fbc40`, GitHub `0e2680dc`, self-hosted `d9371287` (see
+- Merged upstream lines, latest first: GitHub `20517945` (which includes
+  self-hosted `7ef5a17b`), `cc87ef84`, self-hosted `b0943852` and `b51fbc40`,
+  GitHub `0e2680dc`, self-hosted `d9371287` (see
   `git log --first-parent`).
 
 ## Run
