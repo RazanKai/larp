@@ -182,6 +182,7 @@ impl BlobIndex {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
+                heal = true;
                 tracing::warn!(
                     error = %e,
                     path = %file.display(),
@@ -284,6 +285,8 @@ impl BlobIndex {
             })
             .and_then(|()| std::fs::rename(&tmp, &self.file));
         if let Err(e) = written {
+            // The old file may end mid-record. Retry repair only on reopen.
+            self.append_failed.store(true, Relaxed);
             let _ = std::fs::remove_file(&tmp);
             tracing::warn!(
                 error = %e,

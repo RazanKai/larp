@@ -707,3 +707,42 @@ fn a_blob_name_is_its_parts_hashed() {
     let name = name("compute", root, &places, &[b"dxil"], "state");
     assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }
+
+#[cfg(windows)]
+#[test]
+fn failed_index_repair_stops_appends_until_scoped_reopen() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const NEXT: &str = "22222222222222222222222222222222";
+    let scratch = Scratch::new();
+    let dir = disk(&scratch.0, A).entries.unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(INDEX_FILE);
+    let torn = format!("{PSO}\nabcdef");
+    fs::write(&file, &torn).unwrap();
+
+    // Allow reads and writes but deny the replacement rename.
+    let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&file).unwrap();
+    let blocked = disk(&scratch.0, A);
+    drop(lock);
+    let index = blocked.known.as_ref().unwrap();
+    assert!(index.note(NEXT));
+    index.append(NEXT);
+    assert_eq!(fs::read_to_string(&file).unwrap(), torn);
+    drop(blocked);
+
+    let repaired = disk(&scratch.0, A);
+    let index = repaired.known.as_ref().unwrap();
+    assert!(index.note(NEXT));
+    index.append(NEXT);
+    drop(repaired);
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO) && reopened.on_disk(NEXT));
+    for other in [
+        WindowsIdentity { adapter: [0xB2; 32], ..A },
+        WindowsIdentity { driver: 20, ..A },
+        WindowsIdentity { pix: true, ..A },
+    ] {
+        let store = disk(&scratch.0, other);
+        assert!(!store.on_disk(PSO) && !store.on_disk(NEXT));
+    }
+}
