@@ -16,6 +16,16 @@
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
 //!
+//! Where the host has `D3D12_HEAP_TYPE_GPU_UPLOAD` memory (`GPUUploadHeapSupported`,
+//! a large BAR), the card buffer is made there and mapped once, and
+//! [`written`] writes the bytes straight into it: no upload memory, no copy
+//! commands, no copy queue. A writer registers in the current epoch before
+//! it cuts its ranges ([`enter_epoch`]); a submission flips the epoch and
+//! waits only for the writers it drained ([`wait_in_flight`]), so there is
+//! no GPU copy to wait for, only completion of outstanding CPU writes.
+//! `LARP_REBAR_FED_HEAP=0`, a missing mapping, or the heap check
+//! (`LARP_HEAP_CHECK=1`) leaves the heap on the copy-queue path above.
+//!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
@@ -51,8 +61,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -204,6 +214,10 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// The card buffer's first byte as the CPU maps it, when the heap lies
+    /// in `D3D12_HEAP_TYPE_GPU_UPLOAD` memory (`Shadow::fed_mapped`): `0`
+    /// when it is fed through the copy queue.
+    mapped: usize,
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
@@ -596,22 +610,145 @@ fn uploads_made(arena: bool, bytes: u64) {
     MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Copies `len` bytes of title memory at `src` into `dst` (upload memory
-/// of ours). The source lies in the heap's range, which the runtime's views
-/// showed whole when the card buffer was made and which stays reserved for
-/// the run, so it is read where it is; a fault all the same goes to the
-/// kernel's read, and a range the kernel cannot read either is zeros.
+/// Copies `len` bytes of title memory at `src` into `dst` (upload memory of
+/// ours, or the mapped fed heap). The source lies in the heap's range, which
+/// the runtime's views showed whole when the card buffer was made and which
+/// stays reserved for the run, so it is read where it is; a fault all the
+/// same goes to the kernel's read, and a range the kernel cannot read either
+/// is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is `len` bytes this thread may write: upload memory under
+    // the feed's lock, or a range of the mapped card buffer held by the
+    // card's own-range read lock and the epoch guard.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
+}
+
+/// Writes to write-combined card memory before this leave the CPU's buffers
+/// before any store after it: an announcement fenced after its bytes are in
+/// the mapped buffer lets the submission that drains it see them.
+#[inline]
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Title bytes `[from, to)` of the heap beginning at `start` into the
+/// persistently mapped card buffer `base` at the heap-relative offset.
+#[inline]
+fn direct_write(base: *mut u8, start: usize, from: usize, to: usize) {
+    debug_assert!(from >= start && from < to);
+    // SAFETY: `base` maps the heap from `start`; `[from, to)` lies in it.
+    take(from, unsafe { base.add(from - start) }, to - from);
+}
+
+/// Non-zero when the fed heap's card buffer is persistently mapped
+/// (`Shadow::fed_mapped`). Set once in [`fill`], before [`RANGE`].
+static MAPPED_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Serializes draining and the epoch flip in [`take_for_send`] and [`send`]:
+/// two submissions never drain the same epoch or wait on each other's slots.
+static DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Two-slot epoch: a direct writer registers in the current slot, checks
+/// that the epoch did not move under it, writes, fences and unregisters. A
+/// submitter flips the epoch (`SeqCst`) and waits only for the slot it
+/// drained, so writes already under way finish before the dependent lists
+/// are sent, while later writes belong to the next submission.
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static WAIT_MTX: Mutex<()> = Mutex::new(());
+static WAIT_CV: Condvar = Condvar::new();
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard(usize);
+
+impl InFlightGuard {
+    #[inline]
+    fn enter(slot: usize) -> InFlightGuard {
+        // SeqCst pairs with the epoch flip and `wait_in_flight`'s loads: a
+        // writer either sees the old slot and is waited for, or sees the new
+        // one and belongs to the next drain.
+        IN_FLIGHT[slot].fetch_add(1, Ordering::SeqCst);
+        InFlightGuard(slot)
+    }
+}
+
+impl Drop for InFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SeqCst pairs with `WAITERS.fetch_add` in `wait_in_flight`, so a
+        // writer cannot miss a sleeper between its decrement and its notify.
+        if IN_FLIGHT[self.0].fetch_sub(1, Ordering::SeqCst) == 1 && WAITERS.load(Ordering::SeqCst) != 0 {
+            let _g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+            WAIT_CV.notify_all();
+        }
+    }
+}
+
+/// Registers this writer in the epoch it observed and retries if the
+/// submitter flipped it in between.
+#[inline]
+fn enter_epoch() -> InFlightGuard {
+    loop {
+        let slot = EPOCH.load(Ordering::Acquire) & 1;
+        let guard = InFlightGuard::enter(slot);
+        if (EPOCH.load(Ordering::SeqCst) & 1) == slot {
+            return guard;
+        }
+        drop(guard);
+    }
+}
+
+/// Waits for every direct writer in `slot` to finish. A short spin covers a
+/// writer already leaving; a sleeping `Condvar` avoids starving lower-priority
+/// title workers (which `yield_now`/`SwitchToThread` cannot reliably wake).
+#[inline]
+fn wait_in_flight(slot: usize) {
+    if IN_FLIGHT[slot].load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        if IN_FLIGHT[slot].load(Ordering::SeqCst) == 0 {
+            return;
+        }
+    }
+    WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut guard = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while IN_FLIGHT[slot].load(Ordering::SeqCst) != 0 {
+        guard = WAIT_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(guard);
+    WAITERS.fetch_sub(1, Ordering::Release);
+}
+
+/// The card's own ranges as the direct path reads them ([`cards_own`] sets
+/// them under the write lock). A direct writer holds the read lock from its
+/// cut through its writes, so a flip that makes a range the card's waits for
+/// bytes already cut for it; writers over other ranges do not block.
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Whether the fed heap may lie in card memory the CPU maps and be written
+/// straight from title memory: never with the heap check, whose model and
+/// follow-ups the staged path keeps.
+pub(crate) fn direct_feed_allowed() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    true
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
@@ -794,6 +931,23 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        if let Some(mapped) = self.heap.as_ref().and_then(|h| (h.mapped != 0).then_some(h.mapped)) {
+            // With the check the model keeps the bytes the feed queued; the
+            // mapped card buffer is written after it, as the staged path does.
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), byte_len);
+                // SAFETY: `mapped` maps the heap from `start`; `[from, to)`
+                // lies in it, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), (mapped as *mut u8).add(from - start), byte_len) };
+                store_fence();
+                return Ok(());
+            }
+            direct_write(mapped as *mut u8, start, from, to);
+            store_fence();
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -874,6 +1028,7 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped = shadow.fed_mapped;
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -886,7 +1041,26 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let filled = if mapped != 0 {
+            #[cfg(feature = "diagnostics")]
+            {
+                if let Some(model) = &mut feed.model {
+                    take(start, model.as_mut_ptr(), end - start);
+                    // SAFETY: `mapped` maps the heap's whole range, apart from
+                    // the model's bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped as *mut u8, end - start) };
+                } else {
+                    take(start, mapped as *mut u8, end - start);
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, mapped as *mut u8, end - start);
+            store_fence();
+            Ok(())
+        } else {
+            feed.queue(start, start, end, &mut made)
+        };
+        if let Err(want) = filled {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -911,17 +1085,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        MAPPED_BASE.store(mapped, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in a GPU upload heap, written straight from title \
+                 memory at the title's announcements; no staging, no copy queue, no copy-queue wait"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1075,22 +1257,65 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// made they are dropped (counted): its first fill carries them. Called
 /// from any title thread.
 ///
-/// Where a range needs upload memory not yet made, the feed's lock is let
-/// go while it is made ([`Feed`]) and the announcement goes on from that
-/// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// Where the heap's card buffer is persistently mapped (a `GPU_UPLOAD`
+/// heap), the bytes are written straight into it with no lock of the feed's
+/// and no copy queued ([`enter_epoch`]); the next submission waits only for
+/// the writers it drained ([`wait_in_flight`]). Elsewhere, where a range
+/// needs upload memory not yet made, the feed's lock is let go while it is
+/// made ([`Feed`]) and the announcement goes on from that range with the
+/// lock taken again, the ranges worked out again with the card's own ranges
+/// as they are then. Each range's bytes are taken and its copy queued in one
+/// section of the lock, so a later copy of the same bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // Outside the heap, once its range is known: no lock. Load the end
+    // first: `fill` publishes the start before it releases the end, so an
+    // end that is set makes the start that goes with it visible.
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let mapped_base = MAPPED_BASE.load(Ordering::Acquire);
+    #[cfg(feature = "diagnostics")]
+    let checking = check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let checking = false;
+    // The direct path: no feed lock, no upload memory, no copy. The writer
+    // registers in the epoch before cutting its ranges, so a submission that
+    // flips the epoch either sees it and waits, or leaves it to the next one.
+    if stop != 0 && mapped_base != 0 && !checking {
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            let _in_flight = enter_epoch();
+            let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            let mut kept = 0usize;
+            for (a, b) in outside(from, to, &own) {
+                direct_write(mapped_base as *mut u8, start, a, b);
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (b - a) as u64);
+            }
+            if kept > 0 {
+                store_fence();
+            }
+            let passed = to - from;
+            if kept < passed {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (passed - kept) as u64);
+            }
+            drop(own);
+        }
+        return;
+    }
+    // A slow-path announcement can still write the mapped buffer during the
+    // publication transition; it takes part in the same epoch handshake, so
+    // a submission cannot get behind its bytes.
+    let _slow_in_flight = (mapped_base != 0).then(enter_epoch);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1164,7 +1389,8 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -1182,6 +1408,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    // The direct writers hold the read lock from their cut through their
+    // writes: the flip waits for bytes already cut for a range it now owns,
+    // and the writers after it see the new ranges.
+    {
+        let mut direct = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+        *direct = joined.clone();
     }
     feed().cards_own = joined;
 }
@@ -2093,14 +2326,16 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    let direct = MAPPED_BASE.load(Ordering::Relaxed) != 0;
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {} (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
          the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
          title memory that faulted {:.2}",
+        if direct { "ranges written straight" } else { "copies queued" },
         w.0,
         w.1,
         f.0,
@@ -2197,9 +2432,12 @@ fn lie_line(frames: f64) {
     );
 }
 
-/// Whether copies wait for a submission ([`send`]).
+/// Whether copies or direct writes wait for a submission ([`send`],
+/// [`take_for_send`]). A mapped fed heap always says yes: every submission
+/// takes part in the epoch handshake, so a writer that starts just as the
+/// submission looks is either in the epoch it drains or in the next one.
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.load(Ordering::Acquire) || MAPPED_BASE.load(Ordering::Acquire) != 0
 }
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
@@ -2249,6 +2487,14 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    // Flip the epoch before releasing the feed's lock: a direct writer that
+    // registers from here on belongs to the next submission; the writers of
+    // the slot flipped out of are waited for below, with the lock let go.
+    let direct_slot = if MAPPED_BASE.load(Ordering::Acquire) != 0 {
+        Some(EPOCH.fetch_xor(1, Ordering::SeqCst) & 1)
+    } else {
+        None
+    };
     let out = if guard.queued.is_empty() {
         None
     } else {
@@ -2258,6 +2504,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
+    if let Some(slot) = direct_slot {
+        wait_in_flight(slot);
+    }
     drop(made);
     out
 }
@@ -2265,6 +2514,14 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With a mapped heap and no staged copies, only outstanding CPU writes
+    // are waited for: flip the epoch, wait for its writers, and queue nothing.
+    if MAPPED_BASE.load(Ordering::Acquire) != 0 && !QUEUED.load(Ordering::Acquire) {
+        let slot = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
+        wait_in_flight(slot);
+        return None;
+    }
     let (queued, buffer) = drain_for_send(number)?;
     if crate::cardzones::times() {
         lie(&queued);
@@ -2277,6 +2534,12 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if MAPPED_BASE.load(Ordering::Acquire) != 0 && !QUEUED.load(Ordering::Acquire) {
+        let slot = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
+        wait_in_flight(slot);
+        return;
+    }
     let Some((queued, buffer)) = drain_for_send(number) else { return };
     if crate::cardzones::times() {
         lie(&queued);
@@ -2733,6 +2996,64 @@ mod tests {
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
         }
+    }
+
+    #[test]
+    fn direct_writes_land_at_the_range_offset_and_nowhere_else() {
+        // Title memory: a heap of 64 bytes; the "card buffer" a plain buffer
+        // standing in for the mapped one.
+        let title: Vec<u8> = (0..64u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card = vec![0xEEu8; 64];
+        let base = card.as_mut_ptr();
+        direct_write(base, start, start + 8, start + 20);
+        direct_write(base, start, start + 60, start + 64);
+        for (i, &b) in card.iter().enumerate() {
+            let wanted = if (8..20).contains(&i) || (60..64).contains(&i) { i as u8 } else { 0xEE };
+            assert_eq!(b, wanted, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn direct_writes_skip_the_ranges_the_card_owns() {
+        let title: Vec<u8> = (0..256).map(|i| (i % 251) as u8 + 1).collect();
+        let start = title.as_ptr() as usize;
+        let mut card = vec![0xEEu8; 256];
+        let own = [(start + 100, start + 140), (start + 200, start + title.len())];
+        for (a, b) in outside(start, start + title.len(), &own) {
+            direct_write(card.as_mut_ptr(), start, a, b);
+        }
+        for (i, &b) in card.iter().enumerate() {
+            let mine = own.iter().any(|&(a, z)| (a - start..z - start).contains(&i));
+            if mine {
+                assert_eq!(b, 0xEE, "byte {i} is the card's and was written");
+            } else {
+                assert_eq!(b, title[i], "byte {i} was not written");
+            }
+        }
+    }
+
+    #[test]
+    fn the_submitter_waits_for_the_writers_of_the_epoch_it_drains() {
+        // Keep the process-wide epoch and in-flight slots to this test.
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = EPOCH.load(Ordering::SeqCst) & 1;
+        let (entered, writer_entered) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            let _guard = InFlightGuard::enter(slot);
+            entered.send(()).expect("the test is waiting");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            writer_done.store(true, Ordering::SeqCst);
+        });
+        writer_entered.recv().expect("the writer registered");
+        let drained = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
+        assert_eq!(drained, slot);
+        wait_in_flight(drained);
+        assert!(done.load(Ordering::SeqCst), "the submitter returned before the writer finished");
+        writer.join().expect("the writer");
     }
 
     #[test]

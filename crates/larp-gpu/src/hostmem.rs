@@ -69,7 +69,8 @@ pub(crate) enum Pool {
     /// copies, the hashes of copies' pieces on the card.
     Copies,
     /// The title's graphics heap fed on the card (`crate::heapfeed`,
-    /// `Host::uav_buffer_in_heap`).
+    /// `Host::uav_buffer_in_heap` or its `GPU_UPLOAD` form,
+    /// `Host::uav_buffer_in_gpu_upload_heap`).
     FedHeap,
     /// The buffers streamed geometry is cut from (`crate::pieces`).
     Geometry,

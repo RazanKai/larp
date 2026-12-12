@@ -121,9 +121,58 @@ pub(crate) enum Phase {
     /// (`Shadow::writing`), as the lists' steps come; [`Phase::Snapshot`]
     /// is then the taking of the snapshots alone.
     Declare,
+    /// Piece, texture, buffer-object, small/heap, copy-signal and sparse
+    /// sends made before card-copy planning.
+    CopySend,
+    /// The ranges the lists' shaders and card copies declare written.
+    DeclaredWrites,
+    /// The sweep of card copies whose CPU side changed.
+    CardDirty,
+    /// Signalling the graphics queue behind sends made by the submission.
+    SendsSignal,
+    /// Selecting flights, ordering against the other host queue, and
+    /// preparing a pending flight touch.
+    FlightOrder,
+    /// Inside another phase: `Touch::of`, eager or built lazily.
+    TouchBuild,
+    /// Sending the submission's lists and signalling behind them.
+    Execute,
+    /// After an asynchronous send, until the submission returns.
+    After,
+    /// Inside another phase: `Host::behind_copies`, placing the copy
+    /// queue's fence and waits.
+    CopyOrder,
+    /// The pieces' uploads, before the rest of the copy sends.
+    PiecesSend,
+    /// Textures of the title's events, and the slots they wrote.
+    TextureSend,
+    /// The lists' buffer-object uses, minus the diagnostics-only parts.
+    BufferObjects,
+    /// Inside [`Phase::BufferObjects`]: diagnostics of barrier submission
+    /// and submitted buffer objects.
+    BufferObjectDiag,
+    /// The buffer-object check's sweep (diagnostics only).
+    BufferCheck,
+    /// Taken buffers, buffer objects and the fed heap, minus the nested
+    /// copy-send phases below.
+    SmallAndHeapSend,
+    /// Signalling the copy queue's fence behind unsignalled copies.
+    SignalCopies,
+    /// Tile mappings of reserved buffers.
+    SparseSend,
+    /// Inside a copy send: `copy_stream::prepare` and `copy_runs`.
+    CopyPlan,
+    /// Inside a copy send: taking and opening a copy list.
+    CopyList,
+    /// Inside a copy send: recording the copies into the list.
+    CopyRecord,
+    /// Inside a copy send: closing the list and calling the copy queue.
+    CopyExecute,
+    /// Inside a copy send: keeping the list and counting its copies.
+    CopyRetire,
 }
 #[cfg(feature = "diagnostics")]
-const PHASES: usize = 16;
+const PHASES: usize = 38;
 #[cfg(feature = "diagnostics")]
 const PHASE_NAMES: [&str; PHASES] = [
     "outside submissions (all threads)",
@@ -131,7 +180,7 @@ const PHASE_NAMES: [&str; PHASES] = [
     "submission: one asking",
     "submission: refreshes and other steps",
     "submission: snapshots",
-    "submission: card copies sent up",
+    "submission: card-copy plan and command recording",
     "submission: waiting for the card",
     "submission: copying back",
     "the pass over the heap's views (a recording thread)",
@@ -142,6 +191,28 @@ const PHASE_NAMES: [&str; PHASES] = [
     "submission: refreshes, flushes spread over threads",
     "submission: steps of ours, title buffer copies and fills on the CPU",
     "submission: shader-written ranges declared",
+    "submission: sends before card copies (pieces, textures, objects, heap, sparse)",
+    "submission: declared shader writes collected",
+    "submission: card-dirty sweep",
+    "submission: sends signal",
+    "submission: flight ordering",
+    "submission: flight touch construction",
+    "submission: execute and signal",
+    "submission: after the send",
+    "submission: copy-queue ordering",
+    "submission: pieces_send",
+    "submission: texture_send",
+    "submission: buffer-object uses",
+    "submission: buffer-object diagnostics",
+    "submission: buffer-object check sweep (diagnostics)",
+    "submission: small and heap send",
+    "submission: signal copies",
+    "submission: sparse send",
+    "copy send: plan and runs",
+    "copy send: take and open a list",
+    "copy send: record copies",
+    "copy send: close and execute",
+    "copy send: keep and count",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -155,6 +226,9 @@ mod stats {
     /// Per phase: wall microseconds on the submitting thread (exclusive of
     /// the phases entered inside it).
     pub(super) static WALL: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+    /// Per phase: the longest uninterrupted visit since the last report,
+    /// microseconds (exclusive of phases entered inside it, as [`WALL`]).
+    pub(super) static LONGEST_WALL: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     /// Per phase: write-watch askings not made because the memory is a
     /// known view.
     pub(super) static SPARED: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
@@ -306,7 +380,9 @@ fn switch_to(p: u8) -> u8 {
         if let Some(since) = since
             && was != 0
         {
-            stats::WALL[was as usize].fetch_add((now - since).as_micros() as u64, Relaxed);
+            let us = (now - since).as_micros() as u64;
+            stats::WALL[was as usize].fetch_add(us, Relaxed);
+            stats::LONGEST_WALL[was as usize].fetch_max(us, Relaxed);
         }
         n.set((p, Some(now)));
         was
@@ -353,6 +429,7 @@ pub(crate) fn report(frames: f64) {
     let mut all = [0u64; 4];
     for (p, name) in PHASE_NAMES.iter().enumerate() {
         let wall = stats::WALL[p].swap(0, Relaxed);
+        let longest = stats::LONGEST_WALL[p].swap(0, Relaxed);
         let spared = stats::SPARED[p].swap(0, Relaxed);
         let mut text = Vec::new();
         let mut inside = 0;
@@ -376,13 +453,14 @@ pub(crate) fn report(frames: f64) {
         if spared > 0 {
             text.push(format!("write-watch askings spared as known views {:.0}", per(spared)));
         }
-        if wall == 0 && text.is_empty() {
+        if wall == 0 && longest == 0 && text.is_empty() {
             continue;
         }
         tracing::debug!(
-            "  memory-map calls per frame, {name}: {} {:.1} ms in the calls; {}",
+            "  memory-map calls per frame, {name}: {} {:.1} ms in the calls, longest uninterrupted visit {:.1} ms; {}",
             if p == 0 { "(no wall time counted),".to_owned() } else { format!("{:.1} ms on the submitting thread,", per(wall) / 1e3) },
             per(inside) / 1e3,
+            per(longest) / 1e3,
             if text.is_empty() { "none".to_owned() } else { text.join(", ") }
         );
     }

@@ -124,6 +124,10 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Of the fed heap: its buffer's first byte as the CPU maps it, when the
+    /// heap lies in `D3D12_HEAP_TYPE_GPU_UPLOAD` memory; `0` when it is fed
+    /// through the copy queue. [`Shadow::drop`] unmaps it.
+    pub(crate) fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1633,6 +1637,16 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // The fed heap's mapping lives as long as its buffer: take it back
+        // before the placed buffer and the heap go.
+        if self.fed_mapped != 0 {
+            // SAFETY: the mapping was made by `fed_copy` and is not used
+            // after the copy's last holder lets it go.
+            unsafe {
+                self.buffer.Unmap(0, None);
+            }
+            self.fed_mapped = 0;
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -2189,6 +2203,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2327,8 +2342,11 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
+    /// zeroed, placed over a host heap of its own ([`Shadow::on_element`]
+    /// places more in it). Where the host has `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// memory, the heap is made there and mapped once, and the feed writes
+    /// the title's announcements straight into it; elsewhere it is fed
+    /// through the copy queue. Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
@@ -2336,7 +2354,21 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_REBAR_FED_HEAP=0` (or off/false/no) forces the copy-queue
+        // path while the direct path soaks on more cards.
+        let mapped = if fed_rebar_allowed() && crate::heapfeed::direct_feed_allowed() {
+            host.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, fed_mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2344,6 +2376,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -4980,6 +5013,23 @@ fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
 
+/// Whether the fed heap may be placed in `D3D12_HEAP_TYPE_GPU_UPLOAD` memory
+/// and written straight from title memory: yes unless
+/// `LARP_REBAR_FED_HEAP=0` (or `off`/`false`/`no`), a way back to the copy
+/// queue while the direct path soaks on more cards.
+fn fed_rebar_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_REBAR_FED_HEAP").ok();
+        fed_rebar_from(value.as_deref())
+    })
+}
+
+/// [`fed_rebar_allowed`] for the variable's value.
+fn fed_rebar_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// The fed heap's copy for the title buffer `[start, start + len)` of the
 /// graphics heap, made and filled if it is not yet (`crate::heapfeed`
 /// [`fill`](crate::heapfeed::fill)) as the copy of the heap's title buffer
@@ -5300,6 +5350,17 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fed_rebar_is_on_unless_set_to_a_negative() {
+        assert!(fed_rebar_from(None));
+        assert!(fed_rebar_from(Some("1")));
+        assert!(fed_rebar_from(Some("on")));
+        assert!(fed_rebar_from(Some("")));
+        for value in ["0", "off", "OFF", " false ", "No", "\t0\r\n"] {
+            assert!(!fed_rebar_from(Some(value)), "{value:?} should force the staged path");
+        }
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

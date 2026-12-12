@@ -5876,6 +5876,8 @@ impl Touch {
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::TouchBuild);
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::TouchBuild);
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
@@ -8575,6 +8577,8 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyList);
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyList);
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -8635,7 +8639,6 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -8644,8 +8647,14 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
-        let count = runs.len();
+        let (mut runs, count) = {
+            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyPlan);
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyPlan);
+            crate::record_stats::requested(copies.len());
+            let runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+            let count = runs.len();
+            (runs, count)
+        };
         if count == 0 {
             return;
         }
@@ -8677,17 +8686,25 @@ impl Host {
                     Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
+                {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyRecord);
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyRecord);
+                    for r_idx in 0..count {
+                        if r_idx > 0 {
+                            // SAFETY: the list is open on this thread's copy allocator, and
+                            // the global COPY_DEST->COPY_DEST barrier orders overlapping runs.
+                            unsafe { list7.Barrier(&[group]) };
+                        }
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                }
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyExecute);
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyExecute);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
-                            }
-                            emit_run(&list, r_idx, &mut local);
-                        }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -8696,14 +8713,18 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, (lease, list));
-                for (idx, val) in local.into_iter().enumerate() {
-                    if val != 0 {
-                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyRetire);
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyRetire);
+                    keep_copy(number, (lease, list));
+                    for (idx, val) in local.into_iter().enumerate() {
+                        if val != 0 {
+                            COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                        }
                     }
+                    COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 }
-                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -8714,11 +8735,17 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
+            {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyRecord);
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyRecord);
+                emit_run(&list, r_idx, &mut local);
+            }
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyExecute);
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyExecute);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -8727,14 +8754,18 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
-                if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyRetire);
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyRetire);
+                keep_copy(number, (lease, list));
+                for (idx, val) in local.into_iter().enumerate() {
+                    if val != 0 {
+                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                    }
                 }
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
             }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
     }
 
@@ -8764,6 +8795,8 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CopyOrder);
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::CopyOrder);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -9415,7 +9448,11 @@ impl Host {
             }
             None => 0,
         };
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let mut dirty = {
+            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::CardDirty);
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::CardDirty);
+            crate::shadow::card_dirty(sent_as)
+        };
         // The submission's copies between host copies ([`copy_late`],
         // [`refresh_late`]).
         let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -11483,7 +11520,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
-        crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
+        crate::submitzones::to(crate::submitzones::Place::CopySend);
+        crate::vmcalls::set(crate::vmcalls::Phase::CopySend);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -11495,6 +11533,8 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
+        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        crate::vmcalls::set(crate::vmcalls::Phase::PiecesSend);
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
@@ -11502,6 +11542,7 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        crate::vmcalls::set(crate::vmcalls::Phase::TextureSend);
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -11513,12 +11554,18 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
+        crate::submitzones::to(crate::submitzones::Place::BufferObjects);
+        crate::vmcalls::set(crate::vmcalls::Phase::BufferObjects);
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
+            {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::BufferObjectDiag);
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::BufferObjectDiag);
+                crate::barriers::submitted(l);
+            }
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
                 if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
@@ -11531,14 +11578,21 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::BufferObjectDiag);
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::BufferObjectDiag);
                 crate::bufobj::submitting(used);
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
+        {
+            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::BufferCheck);
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::BufferCheck);
+            crate::bufobj::check::sweep();
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        crate::vmcalls::set(crate::vmcalls::Phase::SmallAndHeapSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
@@ -11555,19 +11609,30 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        crate::submitzones::to(crate::submitzones::Place::SignalCopies);
+        crate::vmcalls::set(crate::vmcalls::Phase::SignalCopies);
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::SparseSend);
+        crate::vmcalls::set(crate::vmcalls::Phase::SparseSend);
         crate::sparse::send(self);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        crate::submitzones::to(crate::submitzones::Place::DeclaredWrites);
+        crate::vmcalls::set(crate::vmcalls::Phase::DeclaredWrites);
         let back = declared_writes(runs);
+        crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        crate::submitzones::to(crate::submitzones::Place::SendsSignal);
+        crate::vmcalls::set(crate::vmcalls::Phase::SendsSignal);
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
+        crate::submitzones::to(crate::submitzones::Place::FlightOrder);
+        crate::vmcalls::set(crate::vmcalls::Phase::FlightOrder);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -11611,6 +11676,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            crate::vmcalls::set(crate::vmcalls::Phase::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11630,6 +11696,7 @@ impl Host {
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
+            crate::vmcalls::set(crate::vmcalls::Phase::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -18723,6 +18790,69 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A buffer as [`Host::uav_buffer_in_heap`]'s, over a heap of
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` memory (CPU-visible VRAM on a large
+    /// BAR), mapped once for writes: the fed heap's bytes then go straight
+    /// from title memory into the card buffer, with no staging copies and
+    /// nothing on the copy queue. `None` where the adapter does not
+    /// advertise `GPUUploadHeapSupported`, or the heap, buffer or mapping
+    /// is refused (the caller falls back to the default heap and copies).
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no GPU upload heap for the fed graphics heap");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a live placed buffer in a GPU upload heap; the empty read
+        // range says the CPU writes it only.
+        if unsafe { buffer.Map(0, Some(&empty), Some(&mut data)) }.is_err() || data.is_null() {
+            tracing::warn!(size, "host buffers: the fed graphics heap's GPU upload mapping was refused");
+            return None;
+        }
+        crate::made::at("card buffer (GPU upload)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        note_buffer("unordered access, over a GPU upload heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of

@@ -42,7 +42,46 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    /// The lists' buffer-object uses, minus the diagnostics-only parts.
+    BufferObjects,
+    /// Diagnostics of barrier submission and submitted buffer objects.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    BufferObjectDiag,
+    /// The buffer-object check's sweep (diagnostics only).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    BufferCheck,
+    /// Signalling the copy queue's fence behind unsignalled copies.
+    SignalCopies,
+    /// Tile mappings of reserved buffers.
+    SparseSend,
+    /// Piece, texture, buffer-object, small/heap, copy-signal and sparse
+    /// sends made before card-copy planning.
+    CopySend,
+    /// The ranges the lists' shaders and card copies declare written.
+    DeclaredWrites,
+    /// The sweep of card copies whose CPU side changed.
+    CardDirty,
+    /// The remainder of `Host::card_before`, after the nested sweeps.
     CardBefore,
+    /// Signalling the graphics queue behind sends made by the submission.
+    SendsSignal,
+    /// Selecting flights, ordering against the other host queue, and
+    /// preparing a pending flight touch.
+    FlightOrder,
+    /// `Touch::of`, eager or built lazily.
+    TouchBuild,
+    /// `Host::behind_copies`, placing the copy queue's fence and waits.
+    CopyOrder,
+    /// Inside a copy send: `copy_stream::prepare` and `copy_runs`.
+    CopyPlan,
+    /// Inside a copy send: taking and opening a copy list.
+    CopyList,
+    /// Inside a copy send: recording the copies into the list.
+    CopyRecord,
+    /// Inside a copy send: closing the list and calling the copy queue.
+    CopyExecute,
+    /// Inside a copy send: keeping the list and counting its copies.
+    CopyRetire,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
@@ -108,7 +147,24 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::BufferObjects => at!("submit: buffer-object uses"),
+        Place::BufferObjectDiag => at!("submit: buffer-object diagnostics"),
+        Place::BufferCheck => at!("submit: buffer-object check sweep"),
+        Place::SignalCopies => at!("submit: signal copies"),
+        Place::SparseSend => at!("submit: sparse send"),
+        Place::CopySend => at!("submit: copy sends before card planning"),
+        Place::DeclaredWrites => at!("submit: declared_writes"),
+        Place::CardDirty => at!("submit: card_dirty"),
         Place::CardBefore => at!("submit: card_before"),
+        Place::SendsSignal => at!("submit: sends_signal"),
+        Place::FlightOrder => at!("submit: flight ordering"),
+        Place::TouchBuild => at!("submit: Touch::of"),
+        Place::CopyOrder => at!("submit: behind_copies"),
+        Place::CopyPlan => at!("copy send: plan and runs"),
+        Place::CopyList => at!("copy send: take and open a list"),
+        Place::CopyRecord => at!("copy send: record copies"),
+        Place::CopyExecute => at!("copy send: close and execute"),
+        Place::CopyRetire => at!("copy send: keep and count"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
         Place::Sync => at!("submit: waited-for submission"),
