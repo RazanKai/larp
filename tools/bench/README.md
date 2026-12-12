@@ -5,7 +5,7 @@
 1. It waits for the layer's `every queued one is made, the title gets its input` line.
 2. It finds the new Hyprland window from the launched process tree and focuses it.
 3. It sends one 200 ms Enter through `ydotool` (confirm/A; Space did not start this title's menu).
-4. It waits for the title's render-phase log line, then measures 275 seconds from the keypress.
+4. It waits for the title's render-phase log line, then measures for 275 seconds from the selected anchor (`--measure-from`, the keypress by default).
 5. It closes the window through Hyprland, with a bounded fallback to the process group.
 6. It writes the log, run metadata, resource counters and a `frame-report` report.
 
@@ -43,6 +43,12 @@ request, `LARP_PRELOAD_THREADS=high`, the btrfs cache and the GE-Proton11-6
 prefix. `--env KEY=VALUE` adds a tested environment override.
 `--card-times` sets `LARP_CARD_TIMES=1`; use that only for attribution, not
 for an FPS comparison.
+
+`--measure-from` picks the measurement anchor: `input` (the Enter press, the
+default), `render` (the end of the render-phase build), or `gameplay` (the
+first frame summary at or above `--gameplay-draws`, default 500). The
+gameplay anchor skips the initial low-draw load frames; it does not exclude
+cutscenes, which normally exceed the threshold.
 
 The run leaves:
 

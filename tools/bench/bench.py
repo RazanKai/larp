@@ -386,7 +386,9 @@ def wait_for_gameplay(
     """Wait for the first frame line at or after `accepted` with enough draws.
 
     The line is the title's once-a-second frame summary; its timestamp anchors
-    the measured route after the world has actually started drawing.
+    the measured route after the initial low-draw load frames. The draw count
+    does not distinguish cutscenes from gameplay: a cutscene frame above the
+    threshold anchors the window too.
     """
     deadline = time.monotonic() + timeout
     last_draws: float | None = None
@@ -850,7 +852,8 @@ def parser() -> argparse.ArgumentParser:
         choices=("input", "render", "gameplay"),
         default="input",
         help="anchor the measured window at the start key (input), the end of the render-phase build (render), "
-        "or the first frame summary at or above --gameplay-draws (gameplay; the default for A/B runs)",
+        "or the first frame summary at or above --gameplay-draws (gameplay; skips low-draw load frames, "
+        "not cutscenes)",
     )
     common.add_argument(
         "--gameplay-draws",
